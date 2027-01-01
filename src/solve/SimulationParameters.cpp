@@ -3,6 +3,7 @@
 #include "SimulationParameters.h"
 
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <sstream>
 
@@ -407,10 +408,22 @@ SimulationParameters load_simulation_params(const nlohmann::json& config) {
     sim_params.use_cycle_to_cycle_error =
         sim_config.value("use_cycle_to_cycle_error", false);
     if (sim_params.use_cycle_to_cycle_error) {
-      assert(sim_params.sim_num_cycles >=
-             2);  // need at least two cycles to compute cycle-to-cycle error
+      if (sim_params.sim_num_cycles < 2 || sim_params.sim_pts_per_cycle < 2) {
+        throw std::runtime_error(
+            "Cycle-to-cycle error requires at least two cycles and two "
+            "time points per cycle.");
+      }
       sim_params.sim_cycle_to_cycle_error =
           sim_config.value("sim_cycle_to_cycle_percent_error", 1.0) / 100;
+      if (sim_config.contains("maximum_extra_cycles")) {
+        const auto& limit = sim_config.at("maximum_extra_cycles");
+        if (!limit.is_number_integer() || limit < 0 ||
+            limit > std::numeric_limits<int>::max()) {
+          throw std::runtime_error(
+              "maximum_extra_cycles must be a nonnegative integer in range.");
+        }
+        sim_params.maximum_extra_cycles = limit.get<int>();
+      }
     }
     sim_params.sim_external_step_size = 0.0;
   } else {

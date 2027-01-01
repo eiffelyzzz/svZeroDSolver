@@ -54,7 +54,14 @@ struct SimulationParameters {
                ///< cycles to simulate to be value estimated from equation 21 of
                ///< Pfaller 2021
   double sim_cycle_to_cycle_error{0};  ///< Cycle-to-cycle error
-  int sim_num_time_steps{0};           ///< Total number of time steps
+  /// With use_cycle_to_cycle_error and no RCR or vessel caps, compare mean
+  /// flow and pressure at each distinct vessel end. Means include both
+  /// endpoints. Agreement of adjacent means does not imply waveform agreement.
+  /// maximum_extra_cycles bounds this fallback only (zero checks the requested
+  /// cycles without extending). Exhaustion, missing ends, nonfinite means or
+  /// a required extension with nonperiodic input raise an error.
+  int maximum_extra_cycles{256};
+  int sim_num_time_steps{0};  ///< Total number of time steps
   int sim_nliter{0};  ///< Maximum number of non-linear iterations in time
                       ///< integration
   double sim_rho_infty{0.0};  ///< Spectral radius of generalized-alpha

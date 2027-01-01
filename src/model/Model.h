@@ -195,6 +195,13 @@ class Model {
    */
   Parameter* get_parameter(int param_id);
 
+  /// \return True if time integration uses a table that does not repeat.
+  bool has_nonperiodic_input() const {
+    return std::any_of(
+        parameters.begin(), parameters.end(),
+        [](const Parameter& p) { return !p.is_constant && !p.is_periodic; });
+  }
+
   /**
    * @brief Get the current value of a parameter
    *

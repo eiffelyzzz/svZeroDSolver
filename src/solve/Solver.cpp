@@ -3,10 +3,76 @@
 
 #include "Solver.h"
 
+#include <algorithm>
+#include <cmath>
 #include <iomanip>
+#include <limits>
+#include <set>
 #include <sstream>
 
 #include "csv_writer.h"
+
+namespace {
+// Internal ends proposed by aabrown100-git in #212. Keep the cap selection
+// from #109 whenever available. A shared node contributes just one pair.
+std::vector<std::pair<int, int>> vessel_ends(const Model& model) {
+  std::set<std::pair<int, int>> ends;
+  for (int i = 0; i < model.get_num_blocks(); ++i) {
+    const auto* block = model.get_block(i);
+    if (block->block_class != BlockClass::vessel) continue;
+    for (const auto* nodes : {&block->inlet_nodes, &block->outlet_nodes}) {
+      for (const auto* node : *nodes) {
+        ends.emplace(node->flow_dof, node->pres_dof);
+      }
+    }
+  }
+  if (ends.empty()) {
+    throw std::runtime_error(
+        "Cycle-to-cycle error requires at least one "
+        "vessel end with flow and pressure.");
+  }
+  return {ends.begin(), ends.end()};
+}
+
+// Keep the cap and Windkessel calculations unchanged. Use the same inclusive
+// windows for internal ends, where a reversing signal may have zero net flow.
+bool internal_means_converged(const std::vector<State>& states,
+                              const std::vector<std::pair<int, int>>& ends,
+                              const SimulationParameters& params) {
+  const int n = params.sim_pts_per_cycle;
+  const double roundoff = n * std::numeric_limits<double>::epsilon();
+  bool converged = true;
+  for (const auto& [flow, pressure] : ends) {
+    for (int dof : {flow, pressure}) {
+      double previous = 0.0, current = 0.0;
+      double previous_peak = 0.0, current_peak = 0.0;
+      for (int i = 0; i < n; ++i) {
+        const double a = states[i].y[dof];
+        const double b = states[n - 1 + i].y[dof];
+        previous += a;
+        current += b;
+        previous_peak = std::max(previous_peak, std::abs(a));
+        current_peak = std::max(current_peak, std::abs(b));
+      }
+      previous /= n;
+      current /= n;
+      if (!std::isfinite(previous) || !std::isfinite(current)) {
+        throw std::runtime_error("Nonfinite vessel-end mean flow or pressure.");
+      }
+      // Allow cancellation only when both means are within the rounding
+      // scale of their own n-term sum. Otherwise use relative change.
+      if (std::abs(previous) <= roundoff * previous_peak &&
+          std::abs(current) <= roundoff * current_peak)
+        continue;
+      if (std::abs(current - previous) >
+          params.sim_cycle_to_cycle_error * std::abs(previous)) {
+        converged = false;
+      }
+    }
+  }
+  return converged;
+}
+}  // namespace
 
 Solver::Solver(const nlohmann::json& config) {
   validate_input(config);
@@ -159,16 +225,41 @@ void Solver::run_integration() {
   }
 
   if (simparams.use_cycle_to_cycle_error) {
-    std::vector<std::pair<int, int>> vessel_caps_dof_indices =
-        get_vessel_caps_dof_indices();
+    auto vessel_caps_dof_indices = get_vessel_caps_dof_indices();
 
     if (!(this->model->get_has_windkessel_bc())) {
+      const bool internal = vessel_caps_dof_indices.empty();
+      if (internal) {
+        vessel_caps_dof_indices = vessel_ends(*model);
+        if (!std::isfinite(simparams.sim_cycle_to_cycle_error) ||
+            simparams.sim_cycle_to_cycle_error <= 0.0) {
+          throw std::runtime_error(
+              "sim_cycle_to_cycle_percent_error must be finite and positive.");
+        }
+      }
       assert(last_two_cycles_time_pt_counter == num_time_pts_in_two_cycles);
-      double converged = check_vessel_cap_convergence(states_last_two_cycles,
-                                                      vessel_caps_dof_indices);
+      const auto converged = [&]() {
+        if (internal) {
+          return internal_means_converged(states_last_two_cycles,
+                                          vessel_caps_dof_indices, simparams);
+        }
+        return check_vessel_cap_convergence(states_last_two_cycles,
+                                            vessel_caps_dof_indices);
+      };
       int extra_num_cycles = 0;
-
-      while (!converged) {
+      while (!converged()) {
+        if (internal && extra_num_cycles >= simparams.maximum_extra_cycles) {
+          throw std::runtime_error(
+              "Vessel-end means did not converge within maximum_extra_cycles=" +
+              std::to_string(extra_num_cycles));
+        }
+        // The fallback must not extend a finite, nonrepeating input table.
+        if (internal && extra_num_cycles == 0 &&
+            model->has_nonperiodic_input()) {
+          throw std::runtime_error(
+              "Cannot automatically extend internal vessel-end checks with "
+              "nonperiodic input. Use a fixed duration covered by the data.");
+        }
         std::rotate(
             states_last_two_cycles.begin(),
             states_last_two_cycles.begin() + simparams.sim_pts_per_cycle - 1,
@@ -194,14 +285,11 @@ void Solver::run_integration() {
         }
         extra_num_cycles++;
 
-        converged = check_vessel_cap_convergence(states_last_two_cycles,
-                                                 vessel_caps_dof_indices);
-
         assert(last_two_cycles_time_pt_counter == num_time_pts_in_two_cycles);
       }
       std::cout << "Ran simulation for " << extra_num_cycles
-                << " more cycles to converge flow and pressures at caps"
-                << std::endl;
+                << " more cycles to converge flow and pressures at "
+                << (internal ? "internal vessel ends" : "caps") << std::endl;
     } else {
       for (const std::pair<int, int>& dof_indices : vessel_caps_dof_indices) {
         std::pair<double, double> cycle_to_cycle_errors_in_flow_and_pressure =
